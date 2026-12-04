@@ -3,10 +3,13 @@ package watcher
 import (
 	"context"
 	"errors"
+	"regexp"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/taigrr/clipassist/matchers"
 	"golang.design/x/clipboard"
 )
 
@@ -163,5 +166,88 @@ func TestWriteToClipReturnsClipboardError(t *testing.T) {
 
 	if err := WriteToClip("hello"); !errors.Is(err, wantErr) {
 		t.Fatalf("expected %v, got %v", wantErr, err)
+	}
+}
+
+// Exercise the event loop without initializing or changing the system clipboard.
+func TestRunClipboardWatchStoresAndDispatchesEvents(t *testing.T) {
+	resetClipRing()
+	t.Cleanup(resetClipRing)
+	entries := []string{"first", "日本語 🦊\nsecond", "", "first"}
+	dispatched := make(chan string, len(entries))
+	const matcherID = "watcher-event-regression"
+	matchers.Add(matchers.Matcher{
+		ID:       matcherID,
+		Regex:    regexp.MustCompile(`(?s).*`),
+		FullText: true,
+		F:        func(text string) { dispatched <- text },
+	})
+	t.Cleanup(func() { matchers.Remove(matcherID) })
+	watch := make(chan clipboard.Data, len(entries))
+	for _, entry := range entries {
+		watch <- clipboard.Data{Bytes: []byte(entry)}
+	}
+	close(watch)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		runClipboardWatch(ctx, watch)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher did not drain closed event stream")
+	}
+	for index, entry := range entries {
+		if got := GetClipAtIndex(index + 1); got != entry {
+			t.Errorf("stored event %d = %q, want %q", index, got, entry)
+		}
+	}
+	var got []string
+	for range entries {
+		select {
+		case text := <-dispatched:
+			got = append(got, text)
+		case <-time.After(5 * time.Second):
+			t.Fatal("matcher did not receive every clipboard event")
+		}
+	}
+	// Callbacks run in separate goroutines, so only their contents are ordered here.
+	slices.Sort(got)
+	want := slices.Clone(entries)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("dispatched events = %q, want %q", got, want)
+	}
+}
+
+func TestRunClipboardWatchCancellation(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		watch <-chan clipboard.Data
+	}{
+		{name: "idle channel", watch: make(chan clipboard.Data)},
+		{name: "nil channel"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			started := make(chan struct{})
+			done := make(chan struct{})
+			go func() {
+				close(started)
+				runClipboardWatch(ctx, test.watch)
+				close(done)
+			}()
+			<-started
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("watcher did not return after cancellation")
+			}
+		})
 	}
 }
